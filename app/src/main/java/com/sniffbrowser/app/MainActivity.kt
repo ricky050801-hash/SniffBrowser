@@ -1,10 +1,14 @@
 package com.sniffbrowser.app
 
 import android.annotation.SuppressLint
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
+import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -31,6 +35,16 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_STORAGE)
+        }
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -65,8 +79,13 @@ class MainActivity : ComponentActivity() {
                     window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
                 }
             }
-            setDownloadListener { url, _, _, _, _ ->
-                downloadsViewModel.addDownload(url) {}
+            setDownloadListener { url, userAgent, _, _, _ ->
+                downloadsViewModel.addDownload(
+                    url = url,
+                    referer = this.url,
+                    userAgent = userAgent,
+                    cookie = CookieManager.getInstance().getCookie(url),
+                )
             }
             loadUrl(HOME_URL)
         }
@@ -117,3 +136,5 @@ class MainActivity : ComponentActivity() {
 }
 
 private const val HOME_URL = "https://www.google.com"
+private const val REQUEST_NOTIFICATIONS = 100
+private const val REQUEST_STORAGE = 101

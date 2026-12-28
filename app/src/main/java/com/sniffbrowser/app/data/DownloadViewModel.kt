@@ -1,9 +1,13 @@
 package com.sniffbrowser.app.data
 
 import android.app.Application
-import android.app.DownloadManager
+import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
-import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.content.ActivityNotFoundException
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -11,13 +15,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
+import java.net.URL
+
+data class DownloadSettings(
+    val defaultThreads: Int = DownloadPreferences.AUTO_THREADS,
+    val speedLimitKbPerSecond: Int = 0,
+    val maxConcurrentDownloads: Int = 3,
+    val wifiOnly: Boolean = false,
+)
 
 class DownloadViewModel(application: Application) : AndroidViewModel(application) {
-    private val downloadManager =
-        application.getSystemService(DownloadManager::class.java)
     private val dao = AppDatabase.get(application).downloadDao()
+    private val preferences = DownloadPreferences(application)
 
     val downloads: StateFlow<List<DownloadEntity>> =
         dao.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -25,93 +38,206 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _speedBytesPerSecond = MutableStateFlow(0L)
     val speedBytesPerSecond: StateFlow<Long> = _speedBytesPerSecond
 
+    private val _settings = MutableStateFlow(readSettings())
+    val settings: StateFlow<DownloadSettings> = _settings
+
     init {
+        viewModelScope.launch {
+            val hasWork = dao.observeAll().first().any {
+                it.status == DownloadStatus.QUEUED.name ||
+                    it.status == DownloadStatus.DOWNLOADING.name ||
+                    it.status == DownloadStatus.SCHEDULED.name
+            }
+            if (hasWork) sendServiceCommand(DownloadForegroundService.ACTION_START)
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val previousBytes = mutableMapOf<Long, Long>()
+            var previousBytes = 0L
+            var previousAt = System.currentTimeMillis()
             while (true) {
-                var speed = 0L
-                downloads.value.filter { it.status == STATUS_DOWNLOADING }.forEach { item ->
-                    val cursor = downloadManager.query(
-                        DownloadManager.Query().setFilterById(item.downloadManagerId),
-                    )
-                    cursor.use {
-                        if (it.moveToFirst()) {
-                            val statusIndex =
-                                it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
-                            val bytesIndex =
-                                it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                            val totalIndex =
-                                it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                            val bytes = it.getLong(bytesIndex)
-                            val total = it.getLong(totalIndex)
-                            val status = when (it.getInt(statusIndex)) {
-                                DownloadManager.STATUS_SUCCESSFUL -> STATUS_COMPLETE
-                                DownloadManager.STATUS_FAILED -> STATUS_FAILED
-                                else -> STATUS_DOWNLOADING
-                            }
-                            speed += (bytes - (previousBytes[item.downloadManagerId] ?: bytes))
-                                .coerceAtLeast(0)
-                            previousBytes[item.downloadManagerId] = bytes
-                            if (item.bytesDownloaded != bytes || item.totalBytes != total ||
-                                item.status != status
-                            ) {
-                                dao.update(item.copy(bytesDownloaded = bytes, totalBytes = total, status = status))
-                            }
-                        }
-                    }
-                }
-                _speedBytesPerSecond.value = speed
-                delay(1_000)
+                val current = downloads.value
+                    .filter { it.status == DownloadStatus.DOWNLOADING.name }
+                    .sumOf { it.downloadedBytes }
+                val now = System.currentTimeMillis()
+                _speedBytesPerSecond.value =
+                    ((current - previousBytes).coerceAtLeast(0) * 1000 / (now - previousAt).coerceAtLeast(1))
+                previousBytes = current
+                previousAt = now
+                delay(500)
             }
         }
     }
 
-    fun addDownload(rawUrl: String, onError: (String) -> Unit) {
-        val uri = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull()
-        if (uri?.scheme !in setOf("http", "https") || uri?.host.isNullOrBlank()) {
+    fun addDownload(
+        rawUrl: String,
+        threadCount: Int = preferences.defaultThreads,
+        scheduledTimeMillis: Long? = null,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookie: String? = null,
+        onError: (String) -> Unit = { showMessage(it) },
+    ) {
+        val normalized = rawUrl.trim()
+        val parsed = runCatching { URL(normalized) }.getOrNull()
+        if (parsed == null || parsed.protocol !in setOf("http", "https") || parsed.host.isNullOrBlank()) {
             onError("Masukkan URL HTTP atau HTTPS yang valid.")
             return
         }
-        val safeUri = uri ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             try {
-                val fileName = safeUri.lastPathSegment?.takeIf(String::isNotBlank) ?: "download"
-                val request = DownloadManager.Request(safeUri)
-                    .setTitle(fileName)
-                    .setDescription(safeUri.host)
-                    .setNotificationVisibility(
-                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
-                    )
-                    .setDestinationInExternalPublicDir(
-                        Environment.DIRECTORY_DOWNLOADS,
-                        "Sniff Browser/$fileName",
-                    )
-                val id = downloadManager.enqueue(request)
-                dao.insert(
-                    DownloadEntity(
-                        url = safeUri.toString(),
-                        title = fileName,
-                        category = categoryFor(fileName),
-                        status = STATUS_DOWNLOADING,
-                        downloadManagerId = id,
-                    ),
+                val filename = parsed.path.substringAfterLast('/').takeIf(String::isNotBlank) ?: "download"
+                val scheduled = scheduledTimeMillis?.takeIf { it > System.currentTimeMillis() }
+                val item = DownloadEntity(
+                    fileName = filename,
+                    url = normalized,
+                    referer = referer,
+                    userAgent = userAgent,
+                    cookie = cookie,
+                    status = if (scheduled != null) {
+                        DownloadStatus.SCHEDULED.name
+                    } else {
+                        DownloadStatus.QUEUED.name
+                    },
+                    category = categoryFor(filename).name,
+                    threadCount = threadCount.coerceIn(0, 16),
+                    scheduledTimeMillis = scheduled,
                 )
+                dao.insert(item)
+                DownloadForegroundService.command(getApplication(), DownloadForegroundService.ACTION_START)
             } catch (exception: Exception) {
                 onError(exception.message ?: "Unduhan tidak dapat dimulai.")
             }
         }
     }
 
-    private fun categoryFor(fileName: String): String = when {
-        fileName.matches(Regex("(?i).*\\.(mp4|mkv|webm|mov|avi)$")) -> "Video"
-        fileName.matches(Regex("(?i).*\\.(mp3|m4a|aac|ogg|wav|flac)$")) -> "Audio"
-        fileName.matches(Regex("(?i).*\\.(pdf|docx?|pptx?|xlsx?|txt|zip)$")) -> "Dokumen"
-        else -> "File"
+    fun pause(id: Long) = sendServiceCommand(DownloadForegroundService.ACTION_PAUSE, id)
+
+    fun resume(id: Long) = sendServiceCommand(DownloadForegroundService.ACTION_RESUME, id)
+
+    fun retry(id: Long) = sendServiceCommand(DownloadForegroundService.ACTION_RETRY, id)
+
+    fun pauseAll() = sendServiceCommand(DownloadForegroundService.ACTION_PAUSE_ALL)
+
+    fun resumeAll() = sendServiceCommand(DownloadForegroundService.ACTION_RESUME_ALL)
+
+    fun updateLink(id: Long, newUrl: String, onError: (String) -> Unit = { showMessage(it) }) {
+        val normalized = newUrl.trim()
+        val parsed = runCatching { URL(normalized) }.getOrNull()
+        if (parsed == null || parsed.protocol !in setOf("http", "https") || parsed.host.isNullOrBlank()) {
+            onError("Masukkan URL HTTP atau HTTPS yang valid.")
+            return
+        }
+        sendServiceCommand(
+            DownloadForegroundService.ACTION_UPDATE_LINK,
+            id,
+            normalized,
+        )
+    }
+
+    fun delete(id: Long, alsoDeleteFile: Boolean) {
+        sendServiceCommand(
+            DownloadForegroundService.ACTION_DELETE,
+            id,
+            deleteFile = alsoDeleteFile,
+        )
+    }
+
+    fun openFile(item: DownloadEntity) {
+        val savedPath = item.savePath ?: run {
+            showMessage("File unduhan tidak ditemukan.")
+            return
+        }
+        val app = getApplication<Application>()
+        if (savedPath.startsWith("content:")) {
+            openUri(Uri.parse(savedPath), item.fileName)
+            return
+        }
+        val file = File(savedPath)
+        if (!file.exists()) {
+            showMessage("File unduhan tidak ditemukan.")
+            return
+        }
+        MediaScannerConnection.scanFile(app, arrayOf(file.absolutePath), null) { _, uri ->
+            if (uri != null) openUri(uri, item.fileName)
+            else showMessage("File belum tersedia untuk dibuka.")
+        }
+    }
+
+    fun updateSettings(settings: DownloadSettings) {
+        preferences.defaultThreads = settings.defaultThreads
+        preferences.speedLimitKbPerSecond = settings.speedLimitKbPerSecond
+        preferences.maxConcurrentDownloads = settings.maxConcurrentDownloads
+        preferences.wifiOnly = settings.wifiOnly
+        _settings.value = readSettings()
+    }
+
+    private fun sendServiceCommand(
+        action: String,
+        id: Long? = null,
+        url: String? = null,
+        deleteFile: Boolean = false,
+    ) {
+        try {
+            DownloadForegroundService.command(
+                getApplication(),
+                action,
+                id,
+                url,
+                booleanValue = deleteFile,
+            )
+        } catch (error: Exception) {
+            showMessage(error.message ?: "Perintah unduhan tidak dapat dijalankan.")
+        }
+    }
+
+    private fun openUri(uri: Uri, filename: String) {
+        val app = getApplication<Application>()
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType(filename))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            if (intent.resolveActivity(app.packageManager) == null) {
+                showMessage("Tidak ada aplikasi yang dapat membuka file ini.")
+            } else {
+                app.startActivity(intent)
+            }
+        } catch (_: ActivityNotFoundException) {
+            showMessage("Tidak ada aplikasi yang dapat membuka file ini.")
+        } catch (error: SecurityException) {
+            showMessage(error.message ?: "Izin untuk membuka file ditolak.")
+        }
+    }
+
+    private fun showMessage(message: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(getApplication<Application>(), message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun readSettings() = DownloadSettings(
+        defaultThreads = preferences.defaultThreads,
+        speedLimitKbPerSecond = preferences.speedLimitKbPerSecond,
+        maxConcurrentDownloads = preferences.maxConcurrentDownloads,
+        wifiOnly = preferences.wifiOnly,
+    )
+
+    private fun categoryFor(fileName: String): DownloadCategory = when {
+        fileName.matches(Regex("(?i).*\\.(mp4|mkv|webm|mov|avi|m4v)$")) -> DownloadCategory.VIDEOS
+        fileName.matches(Regex("(?i).*\\.(mp3|m4a|aac|ogg|wav|flac)$")) -> DownloadCategory.AUDIO
+        fileName.matches(Regex("(?i).*\\.(pdf|docx?|pptx?|xlsx?|txt|zip)$")) -> DownloadCategory.DOCUMENTS
+        else -> DownloadCategory.OTHERS
+    }
+
+    private fun mimeType(filename: String): String = when {
+        filename.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+        filename.matches(Regex("(?i).*\\.(mp4|mkv|webm|mov|avi)$")) -> "video/*"
+        filename.matches(Regex("(?i).*\\.(mp3|m4a|aac|ogg|wav|flac)$")) -> "audio/*"
+        else -> "*/*"
     }
 
     companion object {
-        const val STATUS_DOWNLOADING = "Mengunduh"
-        const val STATUS_COMPLETE = "Selesai"
-        const val STATUS_FAILED = "Gagal"
+        const val STATUS_DOWNLOADING = "DOWNLOADING"
+        const val STATUS_COMPLETE = "COMPLETED"
+        const val STATUS_FAILED = "FAILED"
     }
 }
