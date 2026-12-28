@@ -101,11 +101,18 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 val urlExtension = urlName?.substringAfterLast('.', "")?.takeIf {
                     it.isNotBlank() && it.length <= 8 && !it.contains('/')
                 }
+                val googleVideoAudio = parsed.host.endsWith(".googlevideo.com", ignoreCase = true) &&
+                    Uri.parse(normalized).getQueryParameter("itag")
+                        ?.let { it in setOf("139", "140", "141") } == true
                 val forceMp4 = normalizedAudioUrl != null ||
                     parsed.path.endsWith(".m3u8", ignoreCase = true) ||
                     parsed.path.endsWith(".mpd", ignoreCase = true) ||
-                    parsed.host.endsWith(".googlevideo.com", ignoreCase = true)
-                val extension = if (forceMp4) "mp4" else urlExtension
+                    (parsed.host.endsWith(".googlevideo.com", ignoreCase = true) && !googleVideoAudio)
+                val extension = when {
+                    forceMp4 -> "mp4"
+                    googleVideoAudio -> "m4a"
+                    else -> urlExtension
+                }
                 val cleanTitle = pageTitle
                     ?.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
                     ?.trim()

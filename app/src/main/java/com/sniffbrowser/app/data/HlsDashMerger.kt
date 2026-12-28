@@ -45,13 +45,9 @@ object HlsDashMerger {
         val session = FFmpegKit.execute(command)
         if (!ReturnCode.isSuccess(session.returnCode)) {
             outputFile.delete()
-            val detail = session.allLogsAsString
-                .lineSequence()
-                .map(String::trim)
-                .filter(String::isNotEmpty)
-                .takeLast(8)
-                .joinToString("\n")
-                .ifBlank { "FFmpeg tidak memberikan detail tambahan." }
+            val rawLogs: String = session.allLogsAsString.orEmpty()
+            val detail = rawLogs.takeLast(500)
+                .ifBlank { "Proses penggabungan FFmpeg gagal tanpa pesan detail." }
             error("Penggabungan stream gagal:\n$detail")
         }
         check(outputFile.isFile && outputFile.length() > 0) {
