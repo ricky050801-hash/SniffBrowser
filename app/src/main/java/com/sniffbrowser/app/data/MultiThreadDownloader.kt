@@ -5,13 +5,14 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -39,6 +40,12 @@ class MultiThreadDownloader(
         .build()
 
     suspend fun download(initial: DownloadEntity) = withContext(Dispatchers.IO) {
+        if (initial.audioUrl != null || initial.url.contains(".m3u8", ignoreCase = true) ||
+            initial.url.contains(".mpd", ignoreCase = true)
+        ) {
+            downloadWithFfmpeg(initial)
+            return@withContext
+        }
         val metadata = inspect(initial)
         val fileName = sanitizeFileName(metadata.fileName ?: initial.fileName)
         val threads = when {
@@ -110,9 +117,10 @@ class MultiThreadDownloader(
 
                 try {
                     val count = if (threads > 1) threads else 1
-                    kotlinx.coroutines.coroutineScope {
-                        (0 until count).map { index ->
-                            kotlinx.coroutines.launch(Dispatchers.IO) {
+                    coroutineScope {
+                        val segments = (0 until count).toList()
+                        val jobs: List<Job> = segments.map { index ->
+                            launch(Dispatchers.IO) {
                                 val segmentStart =
                                     if (count == 1) 0L else metadata.totalBytes * index / count
                                 val segmentEnd =
@@ -177,7 +185,8 @@ class MultiThreadDownloader(
                                     activeCalls.remove(call)
                                 }
                             }
-                        }.forEach { it.join() }
+                        }
+                        jobs.forEach { it.join() }
                     }
                     report(force = true)
                 } finally {
@@ -234,8 +243,66 @@ class MultiThreadDownloader(
             header("User-Agent", item.userAgent?.takeIf(String::isNotBlank) ?: DEFAULT_USER_AGENT)
             header("Accept-Encoding", "identity")
             item.referer?.takeIf(String::isNotBlank)?.let { header("Referer", it) }
+            item.origin?.takeIf(String::isNotBlank)?.let { header("Origin", it) }
             item.cookie?.takeIf(String::isNotBlank)?.let { header("Cookie", it) }
         }
+
+    private suspend fun downloadWithFfmpeg(item: DownloadEntity) {
+        val fileName = sanitizeFileName(item.fileName)
+        val target = DownloadTarget(context, fileName, item.savePath)
+        val temporary = File(context.cacheDir, "ffmpeg-${item.id}-${System.nanoTime()}.mp4")
+        try {
+            onProgress(item.copy(status = DownloadStatus.DOWNLOADING.name, errorMessage = null))
+            HlsDashMerger.merge(
+                videoUrl = item.url,
+                audioUrl = item.audioUrl,
+                outputFile = temporary,
+                headers = mapOf(
+                    "User-Agent" to (item.userAgent?.takeIf(String::isNotBlank) ?: DEFAULT_USER_AGENT),
+                    "Referer" to item.referer.orEmpty(),
+                    "Origin" to item.origin.orEmpty(),
+                ).filterValues(String::isNotBlank),
+            )
+            target.open().use { output ->
+                output.setLength(0)
+                temporary.inputStream().channel.use { input ->
+                    var position = 0L
+                    while (position < input.size()) {
+                        val copied = output.channel.transferFrom(input, position, input.size() - position)
+                        check(copied > 0) { "Tidak dapat menyalin hasil FFmpeg ke file unduhan" }
+                        position += copied
+                    }
+                    output.fd.sync()
+                    val size = output.length()
+                    onProgress(
+                        item.copy(
+                            fileName = fileName,
+                            savePath = target.path,
+                            totalBytes = size,
+                            downloadedBytes = size,
+                            status = DownloadStatus.DOWNLOADING.name,
+                        ),
+                    )
+                }
+            }
+            target.finish()
+            onProgress(
+                item.copy(
+                    fileName = fileName,
+                    savePath = target.path,
+                    totalBytes = temporary.length(),
+                    downloadedBytes = temporary.length(),
+                    status = DownloadStatus.COMPLETED.name,
+                    errorMessage = null,
+                ),
+            )
+        } finally {
+            target.close()
+            if (temporary.exists() && !temporary.delete()) {
+                temporary.deleteOnExit()
+            }
+        }
+    }
 
     private fun filenameFromHeader(value: String): String? {
         val extended = Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE)
@@ -284,7 +351,7 @@ class MultiThreadDownloader(
         var path: String = existingPath.orEmpty()
             private set
         private var pendingUri: Uri? = existingPath?.takeIf { it.startsWith("content:") }?.let(Uri::parse)
-        private var descriptor: ParcelFileDescriptor? = null
+        private var stagingFile: File? = null
 
         fun open(): RandomAccessFile {
             if (path.isBlank()) {
@@ -304,10 +371,7 @@ class MultiThreadDownloader(
                     ) ?: error("Tidak dapat membuat file di folder Downloads")
                     pendingUri = uri
                     path = uri.toString()
-                    val opened = context.contentResolver.openFileDescriptor(uri, "rw")
-                        ?: error("Tidak dapat membuka file unduhan")
-                    descriptor = opened
-                    return RandomAccessFile(opened.fileDescriptor, "rw")
+                    return RandomAccessFile(stagingFile(uri), "rw")
                 }
                 val directory = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
@@ -326,16 +390,18 @@ class MultiThreadDownloader(
                         null,
                     )
                 }
-                val opened = context.contentResolver.openFileDescriptor(uri, "rw")
-                    ?: error("Tidak dapat membuka file unduhan")
-                descriptor = opened
-                return RandomAccessFile(opened.fileDescriptor, "rw")
+                return RandomAccessFile(stagingFile(uri), "rw")
             }
             return RandomAccessFile(File(path), "rw")
         }
 
         fun finish() {
             pendingUri?.let { uri ->
+                val stage = stagingFile
+                    ?: error("File sementara untuk unduhan tidak ditemukan")
+                context.contentResolver.openOutputStream(uri, "wt")?.use { output ->
+                    stage.inputStream().use { input -> input.copyTo(output) }
+                } ?: error("Tidak dapat menulis file unduhan")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     context.contentResolver.update(
                         uri,
@@ -344,13 +410,16 @@ class MultiThreadDownloader(
                         null,
                     )
                 }
+                check(stage.delete()) { "File sementara unduhan tidak dapat dibersihkan" }
             }
         }
 
-        fun close() {
-            descriptor?.close()
-            descriptor = null
-        }
+        fun close() = Unit
+
+        private fun stagingFile(uri: Uri): File = stagingFile ?: File(
+            context.cacheDir,
+            "download-${uri.hashCode()}-${fileName.hashCode()}.part",
+        ).also { stagingFile = it }
     }
 
     private object GlobalSpeedLimiter {
