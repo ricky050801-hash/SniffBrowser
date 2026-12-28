@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,26 +44,39 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     init {
         viewModelScope.launch {
-            val hasWork = dao.observeAll().first().any {
-                it.status == DownloadStatus.QUEUED.name ||
-                    it.status == DownloadStatus.DOWNLOADING.name ||
-                    it.status == DownloadStatus.SCHEDULED.name
+            try {
+                val hasWork = dao.observeAll().first().any {
+                    it.status == DownloadStatus.QUEUED.name ||
+                        it.status == DownloadStatus.DOWNLOADING.name ||
+                        it.status == DownloadStatus.SCHEDULED.name
+                }
+                if (hasWork) sendServiceCommand(DownloadForegroundService.ACTION_START)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                showMessage(error.message ?: "Antrean unduhan tidak dapat dimuat.")
             }
-            if (hasWork) sendServiceCommand(DownloadForegroundService.ACTION_START)
         }
         viewModelScope.launch(Dispatchers.IO) {
-            var previousBytes = 0L
-            var previousAt = System.currentTimeMillis()
-            while (true) {
-                val current = downloads.value
-                    .filter { it.status == DownloadStatus.DOWNLOADING.name }
-                    .sumOf { it.downloadedBytes }
-                val now = System.currentTimeMillis()
-                _speedBytesPerSecond.value =
-                    ((current - previousBytes).coerceAtLeast(0) * 1000 / (now - previousAt).coerceAtLeast(1))
-                previousBytes = current
-                previousAt = now
-                delay(500)
+            try {
+                var previousBytes = 0L
+                var previousAt = System.currentTimeMillis()
+                while (true) {
+                    val current = downloads.value
+                        .filter { it.status == DownloadStatus.DOWNLOADING.name }
+                        .sumOf { it.downloadedBytes }
+                    val now = System.currentTimeMillis()
+                    _speedBytesPerSecond.value =
+                        ((current - previousBytes).coerceAtLeast(0) * 1000 /
+                            (now - previousAt).coerceAtLeast(1))
+                    previousBytes = current
+                    previousAt = now
+                    delay(500)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                showMessage(error.message ?: "Kecepatan unduhan tidak dapat diperbarui.")
             }
         }
     }
@@ -82,7 +96,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val normalized = rawUrl.trim()
         val parsed = runCatching { URL(normalized) }.getOrNull()
         if (parsed == null || parsed.protocol !in setOf("http", "https") || parsed.host.isNullOrBlank()) {
-            onError("Masukkan URL HTTP atau HTTPS yang valid.")
+            reportError(onError, "Masukkan URL HTTP atau HTTPS yang valid.")
             return
         }
         val normalizedAudioUrl = audioUrl?.trim()
@@ -91,7 +105,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             if (audioParsed == null || audioParsed.protocol !in setOf("http", "https") ||
                 audioParsed.host.isNullOrBlank()
             ) {
-                onError("URL stream audio tidak valid.")
+                reportError(onError, "URL stream audio tidak valid.")
                 return
             }
         }
@@ -105,7 +119,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     Uri.parse(normalized).getQueryParameter("itag")
                         ?.let { it in setOf("139", "140", "141") } == true
                 val forceMp4 = normalizedAudioUrl != null ||
-                    parsed.path.endsWith(".m3u8", ignoreCase = true) ||
+                    normalized.contains(".m3u8", ignoreCase = true) ||
                     parsed.path.endsWith(".mpd", ignoreCase = true) ||
                     (parsed.host.endsWith(".googlevideo.com", ignoreCase = true) && !googleVideoAudio)
                 val extension = when {
@@ -147,7 +161,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 dao.insert(item)
                 DownloadForegroundService.command(getApplication(), DownloadForegroundService.ACTION_START)
             } catch (exception: Exception) {
-                onError(exception.message ?: "Unduhan tidak dapat dimulai.")
+                if (exception is CancellationException) throw exception
+                reportError(onError, exception.message ?: "Unduhan tidak dapat dimulai.")
             }
         }
     }
@@ -166,7 +181,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val normalized = newUrl.trim()
         val parsed = runCatching { URL(normalized) }.getOrNull()
         if (parsed == null || parsed.protocol !in setOf("http", "https") || parsed.host.isNullOrBlank()) {
-            onError("Masukkan URL HTTP atau HTTPS yang valid.")
+            reportError(onError, "Masukkan URL HTTP atau HTTPS yang valid.")
             return
         }
         sendServiceCommand(
@@ -185,32 +200,40 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openFile(item: DownloadEntity) {
-        val savedPath = item.savePath ?: run {
-            showMessage("File unduhan tidak ditemukan.")
-            return
-        }
-        val app = getApplication<Application>()
-        if (savedPath.startsWith("content:")) {
-            openUri(Uri.parse(savedPath), item.fileName)
-            return
-        }
-        val file = File(savedPath)
-        if (!file.exists()) {
-            showMessage("File unduhan tidak ditemukan.")
-            return
-        }
-        MediaScannerConnection.scanFile(app, arrayOf(file.absolutePath), null) { _, uri ->
-            if (uri != null) openUri(uri, item.fileName)
-            else showMessage("File belum tersedia untuk dibuka.")
+        try {
+            val savedPath = item.savePath ?: run {
+                showMessage("File unduhan tidak ditemukan.")
+                return
+            }
+            val app = getApplication<Application>()
+            if (savedPath.startsWith("content:")) {
+                openUri(Uri.parse(savedPath), item.fileName)
+                return
+            }
+            val file = File(savedPath)
+            if (!file.exists()) {
+                showMessage("File unduhan tidak ditemukan.")
+                return
+            }
+            MediaScannerConnection.scanFile(app, arrayOf(file.absolutePath), null) { _, uri ->
+                if (uri != null) openUri(uri, item.fileName)
+                else showMessage("File belum tersedia untuk dibuka.")
+            }
+        } catch (error: Exception) {
+            showMessage(error.message ?: "File unduhan tidak dapat dibuka.")
         }
     }
 
     fun updateSettings(settings: DownloadSettings) {
-        preferences.defaultThreads = settings.defaultThreads
-        preferences.speedLimitKbPerSecond = settings.speedLimitKbPerSecond
-        preferences.maxConcurrentDownloads = settings.maxConcurrentDownloads
-        preferences.wifiOnly = settings.wifiOnly
-        _settings.value = readSettings()
+        try {
+            preferences.defaultThreads = settings.defaultThreads
+            preferences.speedLimitKbPerSecond = settings.speedLimitKbPerSecond
+            preferences.maxConcurrentDownloads = settings.maxConcurrentDownloads
+            preferences.wifiOnly = settings.wifiOnly
+            _settings.value = readSettings()
+        } catch (error: Exception) {
+            showMessage(error.message ?: "Pengaturan unduhan tidak dapat disimpan.")
+        }
     }
 
     private fun sendServiceCommand(
@@ -254,6 +277,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private fun showMessage(message: String) {
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(getApplication<Application>(), message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun reportError(onError: (String) -> Unit, message: String) {
+        try {
+            onError(message)
+        } catch (_: Exception) {
+            showMessage(message)
         }
     }
 
