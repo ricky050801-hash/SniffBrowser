@@ -81,10 +81,11 @@ class MainActivity : ComponentActivity() {
             }
             setDownloadListener { url, userAgent, _, _, _ ->
                 downloadsViewModel.addDownload(
-                    url = url,
+                    rawUrl = url,
                     referer = this.url,
                     userAgent = userAgent,
                     cookie = CookieManager.getInstance().getCookie(url),
+                    pageTitle = this.title,
                 )
             }
             loadUrl(HOME_URL)

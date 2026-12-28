@@ -72,8 +72,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         threadCount: Int = preferences.defaultThreads,
         scheduledTimeMillis: Long? = null,
         referer: String? = null,
+        origin: String? = null,
         userAgent: String? = null,
         cookie: String? = null,
+        audioUrl: String? = null,
+        pageTitle: String? = null,
         onError: (String) -> Unit = { showMessage(it) },
     ) {
         val normalized = rawUrl.trim()
@@ -82,16 +85,49 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             onError("Masukkan URL HTTP atau HTTPS yang valid.")
             return
         }
+        val normalizedAudioUrl = audioUrl?.trim()
+        if (normalizedAudioUrl != null) {
+            val audioParsed = runCatching { URL(normalizedAudioUrl) }.getOrNull()
+            if (audioParsed == null || audioParsed.protocol !in setOf("http", "https") ||
+                audioParsed.host.isNullOrBlank()
+            ) {
+                onError("URL stream audio tidak valid.")
+                return
+            }
+        }
         viewModelScope.launch {
             try {
-                val filename = parsed.path.substringAfterLast('/').takeIf(String::isNotBlank) ?: "download"
+                val urlName = parsed.path.substringAfterLast('/').takeIf(String::isNotBlank)
+                val urlExtension = urlName?.substringAfterLast('.', "")?.takeIf {
+                    it.isNotBlank() && it.length <= 8 && !it.contains('/')
+                }
+                val forceMp4 = normalizedAudioUrl != null ||
+                    parsed.path.endsWith(".m3u8", ignoreCase = true) ||
+                    parsed.path.endsWith(".mpd", ignoreCase = true) ||
+                    parsed.host.endsWith(".googlevideo.com", ignoreCase = true)
+                val extension = if (forceMp4) "mp4" else urlExtension
+                val cleanTitle = pageTitle
+                    ?.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
+                    ?.trim()
+                    ?.take(120)
+                    ?.takeIf(String::isNotBlank)
+                val filename = if (cleanTitle != null) {
+                    val base = cleanTitle.substringBeforeLast('.', cleanTitle)
+                    if (extension != null) "$base.$extension" else base
+                } else if (normalizedAudioUrl != null || forceMp4) {
+                    (urlName?.substringBeforeLast('.', urlName) ?: "download") + ".mp4"
+                } else {
+                    urlName ?: "download"
+                }
                 val scheduled = scheduledTimeMillis?.takeIf { it > System.currentTimeMillis() }
                 val item = DownloadEntity(
                     fileName = filename,
                     url = normalized,
                     referer = referer,
+                    origin = origin,
                     userAgent = userAgent,
                     cookie = cookie,
+                    audioUrl = normalizedAudioUrl,
                     status = if (scheduled != null) {
                         DownloadStatus.SCHEDULED.name
                     } else {
