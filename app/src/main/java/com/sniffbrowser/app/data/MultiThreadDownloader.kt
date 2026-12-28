@@ -22,6 +22,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.URLDecoder
 import java.nio.ByteBuffer
@@ -75,6 +76,7 @@ class MultiThreadDownloader(
 
         try {
             target.open().use { file ->
+                if (target.usedMediaStoreFallback) positions.fill(0L)
                 if (metadata.supportsRange && totalBytes > 0) file.setLength(totalBytes)
                 else if (!metadata.supportsRange) file.setLength(0)
                 savedPath = target.path
@@ -352,33 +354,15 @@ class MultiThreadDownloader(
             private set
         private var pendingUri: Uri? = existingPath?.takeIf { it.startsWith("content:") }?.let(Uri::parse)
         private var stagingFile: File? = null
+        var usedMediaStoreFallback: Boolean = false
+            private set
 
         fun open(): RandomAccessFile {
             if (path.isBlank()) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                        put(
-                            MediaStore.Downloads.RELATIVE_PATH,
-                            "${Environment.DIRECTORY_DOWNLOADS}/SniffBrowser",
-                        )
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    val uri = context.contentResolver.insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        values,
-                    ) ?: error("Tidak dapat membuat file di folder Downloads")
-                    pendingUri = uri
-                    path = uri.toString()
-                    return RandomAccessFile(stagingFile(uri), "rw")
+                    return openMediaStore()
                 }
-                val directory = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "SniffBrowser",
-                )
-                check(directory.exists() || directory.mkdirs()) { "Tidak dapat membuat folder unduhan" }
-                path = File(directory, fileName).absolutePath
+                path = legacyDestination().absolutePath
             }
             if (path.startsWith("content:")) {
                 val uri = Uri.parse(path)
@@ -392,7 +376,19 @@ class MultiThreadDownloader(
                 }
                 return RandomAccessFile(stagingFile(uri), "rw")
             }
-            return RandomAccessFile(File(path), "rw")
+            return try {
+                RandomAccessFile(File(path), "rw")
+            } catch (error: IOException) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) throw error
+                path = ""
+                usedMediaStoreFallback = true
+                openMediaStore()
+            } catch (error: SecurityException) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) throw error
+                path = ""
+                usedMediaStoreFallback = true
+                openMediaStore()
+            }
         }
 
         fun finish() {
@@ -415,6 +411,36 @@ class MultiThreadDownloader(
         }
 
         fun close() = Unit
+
+        private fun openMediaStore(): RandomAccessFile {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/SniffBrowser",
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                values,
+            ) ?: error("Tidak dapat membuat file di folder Downloads")
+            pendingUri = uri
+            path = uri.toString()
+            return RandomAccessFile(stagingFile(uri), "rw")
+        }
+
+        private fun legacyDestination(): File {
+            val directory = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "SniffBrowser",
+            )
+            check((directory.exists() && directory.isDirectory) || directory.mkdirs()) {
+                "Tidak dapat membuat folder unduhan"
+            }
+            return File(directory, fileName)
+        }
 
         private fun stagingFile(uri: Uri): File = stagingFile ?: File(
             context.cacheDir,

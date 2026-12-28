@@ -8,12 +8,14 @@ import android.app.Service
 import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.sniffbrowser.app.MainActivity
 import com.sniffbrowser.app.R
@@ -50,15 +52,15 @@ class DownloadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        notifications = getSystemService(NotificationManager::class.java)
+        startForegroundSafely()
         dao = AppDatabase.get(this).downloadDao()
         preferences = DownloadPreferences(this)
-        notifications = getSystemService(NotificationManager::class.java)
-        createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!startForegroundSafely()) return START_NOT_STICKY
         latestStartId = startId
-        startForeground(NOTIFICATION_ID, buildNotification())
         when (intent?.action) {
             ACTION_PAUSE -> serviceScope.launch { pause(intent.getLongExtra(EXTRA_ID, -1)) }
             ACTION_PAUSE_ALL -> serviceScope.launch { pauseAll() }
@@ -391,6 +393,25 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private fun startForegroundSafely(): Boolean = try {
+        createNotificationChannel()
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        true
+    } catch (error: Exception) {
+        Log.e(TAG, "Unable to promote download service to foreground", error)
+        stopSelf()
+        false
+    }
+
     private fun formatSpeed(bytes: Long): String =
         if (bytes < 1024) "$bytes B/s" else String.format("%.1f KB/s", bytes / 1024.0)
 
@@ -404,6 +425,7 @@ class DownloadForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "DownloadForegroundService"
         private const val CHANNEL_ID = "download_progress"
         private const val NOTIFICATION_ID = 4100
         const val ACTION_PAUSE = "com.sniffbrowser.app.download.PAUSE"

@@ -1,13 +1,24 @@
 package com.sniffbrowser.app.data
 
 import android.net.Uri
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.WeakHashMap
 
 enum class MediaKind(val label: String) {
@@ -24,11 +35,19 @@ data class DetectedMedia(
     val estimatedBytes: Long?,
     val userAgent: String,
     val referer: String?,
+    val estimatedBitrate: Long? = null,
 )
 
 object MediaSniffer {
     private val states = WeakHashMap<WebView, MutableStateFlow<List<DetectedMedia>>>()
     private val pageContexts = WeakHashMap<WebView, Pair<String, String>>()
+    private val playlistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val playlistClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
+    private val playlistsBeingInspected = ConcurrentHashMap.newKeySet<String>()
 
     @Synchronized
     fun updatePageContext(webView: WebView, pageUrl: String, userAgent: String) {
@@ -78,12 +97,17 @@ object MediaSniffer {
                 ?.value?.takeIf(String::isNotBlank) ?: pageUrl,
             contentLength = contentLength,
         ) ?: return
+        val flow = synchronized(this) {
+            states.getOrPut(webView) { MutableStateFlow(emptyList()) }
+        }
         synchronized(this) {
-            val flow = states.getOrPut(webView) { MutableStateFlow(emptyList()) }
             flow.update { current ->
                 if (current.any { dedupeKey(it.url) == dedupeKey(item.url) }) current
                 else current + item
             }
+        }
+        if (item.extension == "m3u8" && playlistsBeingInspected.add(item.url)) {
+            inspectMasterPlaylist(item.url, item, flow)
         }
     }
 
@@ -144,13 +168,13 @@ object MediaSniffer {
             else -> return null
         }
         val quality = if (isGoogleVideo) when (itag) {
-            "37", "299", "303" -> "1080p"
-            "22", "298", "302" -> "720p"
+            "37", "137", "248", "299", "303" -> "1080p"
+            "22", "136", "247", "298", "302" -> "720p"
             "135", "244" -> "480p"
             "18", "134", "160", "243" -> "360p"
             "140", "141", "139" -> "Audio M4A"
             else -> itag?.let { "itag $it" }
-        } else null
+        } else resolutionFromUrl(url)
         val normalizedUrl = if (isGoogleVideo && path.endsWith("/videoplayback")) {
             removeRangeParameter(url)
         } else {
@@ -166,6 +190,92 @@ object MediaSniffer {
             referer = referer,
         )
     }
+
+    private fun inspectMasterPlaylist(
+        playlistUrl: String,
+        source: DetectedMedia,
+        flow: MutableStateFlow<List<DetectedMedia>>,
+    ) {
+        playlistScope.launch {
+            try {
+                val request = Request.Builder().url(playlistUrl)
+                    .header("User-Agent", source.userAgent.ifBlank { DEFAULT_USER_AGENT })
+                    .apply { source.referer?.takeIf(String::isNotBlank)?.let { header("Referer", it) } }
+                    .build()
+                val variants = playlistClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use emptyList()
+                    val body = response.body ?: return@use emptyList()
+                    val lines = mutableListOf<String>()
+                    val reader = body.charStream().buffered()
+                    var totalChars = 0
+                    while (totalChars < MAX_PLAYLIST_CHARS) {
+                        val line = reader.readLine() ?: break
+                        totalChars += line.length + 1
+                        lines += line
+                    }
+                    parseMasterVariants(playlistUrl, source, lines)
+                }
+                if (variants.isNotEmpty()) {
+                    flow.update { current ->
+                        if (current.none { it.url == playlistUrl }) return@update current
+                        val variantUrls = variants.mapTo(HashSet()) { it.url }
+                        val retained = current.filterNot {
+                            it.url == playlistUrl || it.url in variantUrls
+                        }
+                        (retained + variants).distinctBy { dedupeKey(it.url) }
+                    }
+                }
+            } catch (error: IOException) {
+                Log.w(TAG, "Could not inspect HLS master playlist; keeping original stream", error)
+            } finally {
+                playlistsBeingInspected.remove(playlistUrl)
+            }
+        }
+    }
+
+    private fun parseMasterVariants(
+        playlistUrl: String,
+        source: DetectedMedia,
+        lines: List<String>,
+    ): List<DetectedMedia> {
+        if (lines.none { it.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) }) return emptyList()
+        val base = runCatching { URI(playlistUrl) }.getOrNull() ?: return emptyList()
+        val variants = mutableListOf<DetectedMedia>()
+        var attributes: String? = null
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                attributes = line.substringAfter(':', "")
+                continue
+            }
+            val info = attributes ?: continue
+            if (line.isBlank() || line.startsWith("#")) continue
+            attributes = null
+            val variantUrl = runCatching { base.resolve(line).toString() }.getOrNull() ?: continue
+            val resolution = Regex(
+                """(?:^|,)\s*RESOLUTION\s*=\s*(\d+)x(\d+)""",
+                RegexOption.IGNORE_CASE,
+            )
+                .find(info)
+            val height = resolution?.groupValues?.getOrNull(2)?.toIntOrNull()
+            val quality = height?.let { "${it}p" } ?: resolutionFromUrl(variantUrl)
+            val bitrate = Regex("""(?:^|,)\s*BANDWIDTH\s*=\s*(\d+)""", RegexOption.IGNORE_CASE)
+                .find(info)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            val parsed = parse(
+                variantUrl,
+                source.userAgent,
+                source.referer,
+            ) ?: continue
+            variants += parsed.copy(
+                quality = quality ?: parsed.quality,
+                estimatedBitrate = bitrate,
+            )
+        }
+        return variants.distinctBy { dedupeKey(it.url) }
+    }
+
+    private fun resolutionFromUrl(url: String): String? =
+        Regex("""(?:^|[/_.?&=-])(1080|720|480|360)p(?:[/_.?&=-]|$)""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.getOrNull(1)?.let { "${it}p" }
 
     fun javascript(): String = """
         (function() {
@@ -224,6 +334,10 @@ object MediaSniffer {
             .encodedQuery(kept.joinToString("&").takeIf(String::isNotEmpty))
             .build().toString()
     }
+
+    private const val DEFAULT_USER_AGENT = "SniffBrowser/1.0 (Android)"
+    private const val MAX_PLAYLIST_CHARS = 512 * 1024
+    private const val TAG = "MediaSniffer"
 }
 
 class MediaSnifferBridge(

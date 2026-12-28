@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.os.Message
+import android.widget.Toast
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -108,13 +109,21 @@ class MainActivity : ComponentActivity() {
                                         currentWebView.reload()
                                     },
                                     onDownloadMedia = { item, audioUrl ->
-                                        downloadsViewModel.addDownload(
-                                            rawUrl = item.url,
-                                            referer = item.referer ?: currentWebView.url,
-                                            userAgent = item.userAgent,
-                                            audioUrl = audioUrl,
-                                            pageTitle = currentWebView.title,
-                                        )
+                                        try {
+                                            downloadsViewModel.addDownload(
+                                                rawUrl = item.url,
+                                                referer = item.referer ?: currentWebView.url,
+                                                userAgent = item.userAgent,
+                                                audioUrl = audioUrl,
+                                                pageTitle = currentWebView.title,
+                                            )
+                                        } catch (error: Exception) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                error.message ?: "Unduhan tidak dapat dimulai.",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
                                     },
                                 )
                             }
@@ -259,12 +268,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
             setDownloadListener { url, userAgent, _, _, _ ->
-                downloadsViewModel.addDownload(
-                    rawUrl = url,
-                    referer = this.url,
-                    userAgent = userAgent,
-                    pageTitle = this.title,
-                )
+                try {
+                    downloadsViewModel.addDownload(
+                        rawUrl = url,
+                        referer = this.url,
+                        userAgent = userAgent,
+                        pageTitle = this.title,
+                    )
+                } catch (error: Exception) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        error.message ?: "Unduhan tidak dapat dimulai.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             }
         }
         browserTabs.add(view)

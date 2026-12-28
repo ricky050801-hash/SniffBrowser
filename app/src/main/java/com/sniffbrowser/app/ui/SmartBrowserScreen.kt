@@ -5,6 +5,7 @@ package com.sniffbrowser.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.webkit.WebView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -37,7 +38,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -62,7 +64,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import android.widget.Toast
 import androidx.compose.ui.viewinterop.AndroidView
 import com.sniffbrowser.app.data.BrowserStorage
 import com.sniffbrowser.app.data.DetectedMedia
@@ -107,6 +113,11 @@ fun SmartBrowserScreen(
     var showingHistory by remember { mutableStateOf(false) }
     var grabResult by remember { mutableStateOf<String?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val startMediaDownload: (DetectedMedia, String?) -> Unit = { item, audioUrl ->
+        mediaSheet = false
+        Toast.makeText(context, "Mulai mengunduh...", Toast.LENGTH_SHORT).show()
+        onDownloadMedia(item, audioUrl)
+    }
 
     LaunchedEffect(webView, pageVersion) {
         address = webView.url ?: address
@@ -286,31 +297,93 @@ fun SmartBrowserScreen(
                 if (video != null && audio != null) {
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                        onClick = { onDownloadMedia(video, audio.url) },
+                        onClick = { startMediaDownload(video, audio.url) },
                     ) { Text("Unduh & Gabung Video + Audio (MP4)") }
                 }
                 LazyColumn(Modifier.heightIn(max = 480.dp)) {
                     items(visibleItems, key = { it.url }) { item ->
+                        val fileExtension = if (
+                            item.kind == MediaKind.AUDIO || item.quality == "Audio M4A"
+                        ) "m4a" else "mp4"
+                        val cleanTitle = webView.title.orEmpty()
+                            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
+                            .trim()
+                            .replace(Regex("(?i)\\.(mp4|m4a|m3u8)$"), "")
+                            .take(100)
+                            .ifBlank { "Media terdeteksi" }
+                        val fileTitle = "$cleanTitle.$fileExtension"
+                        val format = when {
+                            item.kind == MediaKind.AUDIO || item.quality == "Audio M4A" -> "M4A"
+                            item.extension.equals("m3u8", ignoreCase = true) -> "MP4 (HLS)"
+                            item.kind == MediaKind.VIDEO -> "MP4"
+                            else -> item.extension.uppercase()
+                        }
+                        val estimate = item.estimatedBitrate?.let {
+                            "${(it / 1000).coerceAtLeast(1)} kbps"
+                        } ?: item.estimatedBytes?.let { "~ ${formatBytes(it)}" }
+                            ?: "Ukuran belum diketahui"
+                        val source = Uri.parse(item.url).host ?: item.url
                         Column(
                             Modifier.fillMaxWidth().padding(vertical = 7.dp)
                                 .background(Color(0xFF242424), RoundedCornerShape(12.dp))
                                 .padding(12.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                AssistChip(
-                                    onClick = {},
-                                    label = { Text(item.quality ?: item.extension.uppercase()) },
-                                )
-                                Text(item.kind.label, color = SecondaryText)
+                            Text(
+                                fileTitle,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                            )
+                            Row(
+                                modifier = Modifier.padding(top = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box(
+                                    Modifier.background(Color(0xFFFFC107), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        item.quality ?: if (fileExtension == "m4a") "Audio M4A" else item.kind.label,
+                                        color = Color(0xFF211800),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                Box(
+                                    Modifier.background(Color(0xFF383838), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                ) {
+                                    Text(format, color = Color.White, fontSize = 12.sp)
+                                }
                                 Text(
-                                    item.estimatedBytes?.let(::formatBytes) ?: "Ukuran belum diketahui",
+                                    estimate,
                                     color = SecondaryText,
-                                    modifier = Modifier.padding(start = 7.dp),
+                                    fontSize = 12.sp,
                                 )
                             }
-                            Text(item.url, maxLines = 2)
-                            Row {
-                                TextButton(onClick = { onDownloadMedia(item, null) }) { Text("Unduh") }
+                            Text(
+                                source,
+                                modifier = Modifier.padding(top = 6.dp),
+                                color = SecondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 12.sp,
+                            )
+                            Row(
+                                modifier = Modifier.padding(top = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Button(
+                                    onClick = { startMediaDownload(item, null) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFFFFC107),
+                                        contentColor = Color(0xFF211800),
+                                    ),
+                                ) {
+                                    Text("Unduh", fontWeight = FontWeight.Bold)
+                                }
                                 TextButton(onClick = { copyToClipboard(context, item.url) }) {
                                     Icon(Icons.Default.ContentCopy, null)
                                     Text("Salin Link")
